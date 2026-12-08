@@ -38,6 +38,7 @@ import { isCriticalProcess, KillResult, KillTarget } from "./utils/kill";
 import { parseCachedProcesses, serializeProcesses } from "./utils/process-cache";
 import { isSortBy, PAGE_SIZE, selectProcesses, SortBy, splitNotResponding, takePage } from "./utils/process-list";
 import { shouldRefreshProcesses } from "./utils/refresh";
+import { fetchProcessDetails, formatElapsed, ProcessDetails, toInlineCode } from "./utils/process-details";
 import { ignoreRequestTimeouts } from "./utils/render-timeout";
 import {
   controlService,
@@ -191,6 +192,13 @@ export default function ProcessList() {
   const servicesChangedHere = useRef(new Set<string>());
   // A ref, not state: moving the selection must not re-send the list.
   const selectedItemId = useRef<string | null>(null);
+  // The detail panel is off by default. While it is on, the selection is state as well, so
+  // that moving it loads the details of the newly selected process.
+  const [isShowingDetail, setIsShowingDetail] = useState(false);
+  const [detailItemId, setDetailItemId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<{ key: string; details?: ProcessDetails; isLoading: boolean }>();
+  // Details by process id and creation time. `null` means the process could not be read.
+  const detailCache = useRef(new Map<string, ProcessDetails | null>());
   const [disabledServices, setDisabledServices] = useState<DisabledService[]>([]);
   // A kill or restart changes the process table. A read that began before it finished shows
   // the table as it was (the killed process included), so its result is dropped and the
@@ -377,6 +385,55 @@ export default function ProcessList() {
     }),
     [fetchResult],
   );
+
+  // A process id is reused once its process exits; with the creation time (Windows) it names
+  // one process for good. On macOS, cached details are dropped once the id leaves the list.
+  const detailKey = (id: number) => `${id}:${listed.startedAtById.get(id) ?? ""}`;
+
+  useEffect(() => {
+    const current = new Set(fetchResult.map((item) => detailKey(item.id)));
+    for (const key of detailCache.current.keys()) {
+      if (!current.has(key)) {
+        detailCache.current.delete(key);
+      }
+    }
+  }, [listed]);
+
+  useEffect(() => {
+    const id = detailItemId == null ? NaN : Number(detailItemId);
+    if (!isShowingDetail || !Number.isInteger(id)) {
+      return;
+    }
+    const key = detailKey(id);
+    const cached = detailCache.current.get(key);
+    if (cached !== undefined) {
+      setDetail({ key, details: cached ?? undefined, isLoading: false });
+      return;
+    }
+    setDetail({ key, isLoading: true });
+    let isCancelled = false;
+    // Moving through the list with the arrow keys must not start a read for every row passed.
+    const timer = setTimeout(() => {
+      fetchProcessDetails(id)
+        .catch(() => undefined)
+        .then((details) => {
+          detailCache.current.set(key, details ?? null);
+          if (!isCancelled) {
+            setDetail({ key, details, isLoading: false });
+          }
+        });
+    }, 150);
+    return () => {
+      isCancelled = true;
+      clearTimeout(timer);
+    };
+  }, [isShowingDetail, detailItemId]);
+
+  const toggleDetail = () => {
+    setDetailItemId(selectedItemId.current);
+    setIsShowingDetail((value) => !value);
+  };
+
   const page = takePage(others, visibleCount, (item) => String(item.id) === selectedItemId.current);
   // Services this extension disabled stay listed until they are enabled again: once a service
   // is off, there is no process row left to act on.
@@ -882,6 +939,68 @@ export default function ProcessList() {
   const processCount = groupedProcesses.length;
   const isShowingInitialLoadingState = isLoadingProcesses && (processCount === 0 || isShowingCachedList);
 
+  const PROCESS_TYPE_LABELS: Record<Process["type"], string> = {
+    app: "App",
+    aggregatedApp: "App (grouped)",
+    prefPane: "Preference Pane",
+    binary: "Background Process",
+  };
+
+  const renderDetail = (process: Process) => {
+    // Only the selected row has its details read; the others would never be seen.
+    const isCurrent = detail?.key === detailKey(process.id) && String(process.id) === detailItemId;
+    const details = isCurrent ? detail?.details : undefined;
+    const isLoading = !isCurrent || detail?.isLoading === true;
+    const command = details?.command ?? (isLoading ? undefined : process.path || undefined);
+    const markdown = isLoading
+      ? undefined
+      : `### Command\n\n${command ? toInlineCode(command) : "_Not available._"}${
+          details ? "" : "\n\nThe process has exited, or its details could not be read."
+        }`;
+    const Label = List.Item.Detail.Metadata.Label;
+    return (
+      <List.Item.Detail
+        isLoading={isLoading}
+        markdown={markdown}
+        metadata={
+          <List.Item.Detail.Metadata>
+            <Label title="Name" text={process.processName} />
+            {process.appName ? <Label title="App" text={process.appName} /> : null}
+            <Label title="Type" text={PROCESS_TYPE_LABELS[process.type]} />
+            <Label title="PID" text={String(process.id)} />
+            <Label
+              title="Parent PID"
+              text={`${process.pid}${listed.nameById.has(process.pid) ? ` (${listed.nameById.get(process.pid)})` : ""}`}
+            />
+            {process.type === "aggregatedApp" && process.childProcessIds?.length ? (
+              <Label title="Grouped Processes" text={String(process.childProcessIds.length + 1)} />
+            ) : null}
+            {details?.user ? <Label title="User" text={details.user} /> : null}
+            {details?.startedAt ? <Label title="Started" text={details.startedAt.toLocaleString()} /> : null}
+            {details?.startedAt ? (
+              <Label title="Running For" text={formatElapsed(Date.now() - details.startedAt.getTime())} />
+            ) : null}
+            <List.Item.Detail.Metadata.Separator />
+            <Label title="CPU" text={`${process.cpu.toFixed(2)}%`} />
+            <Label title="Memory" text={formatMemoryDetailed(process.mem)} />
+            {process.gpu === undefined ? null : <Label title="GPU" text={`${process.gpu.toFixed(1)}%`} />}
+            {process.isNotResponding ? (
+              <List.Item.Detail.Metadata.TagList title="Status">
+                <List.Item.Detail.Metadata.TagList.Item text="Not Responding" color={Color.Red} />
+              </List.Item.Detail.Metadata.TagList>
+            ) : null}
+            {process.path ? (
+              <>
+                <List.Item.Detail.Metadata.Separator />
+                <Label title="Path" text={process.path} />
+              </>
+            ) : null}
+          </List.Item.Detail.Metadata>
+        }
+      />
+    );
+  };
+
   const renderProcess = (process: Process) => {
     const canRestartProcess = hasRestartLaunchPath(process);
     const isRunByService = getServiceAncestry(process) !== undefined;
@@ -891,8 +1010,9 @@ export default function ProcessList() {
         key={process.id}
         id={String(process.id)}
         title={process.processName}
-        subtitle={subtitleString(process)}
+        subtitle={isShowingDetail ? undefined : subtitleString(process)}
         icon={icon}
+        detail={isShowingDetail ? renderDetail(process) : undefined}
         accessories={[
           {
             text: formatCpu(process.cpu),
@@ -967,6 +1087,15 @@ export default function ProcessList() {
                   onAction={() => controlServiceOf(process, "disable")}
                 />
               ) : null}
+              <Action
+                title={isShowingDetail ? "Hide Details" : "Show Details"}
+                icon={Icon.Sidebar}
+                shortcut={{
+                  macOS: { modifiers: ["cmd"], key: "i" },
+                  Windows: { modifiers: ["ctrl"], key: "i" },
+                }}
+                onAction={toggleDetail}
+              />
               {process.path == null ? null : (
                 <Action.CopyToClipboard
                   title="Copy Path"
@@ -974,6 +1103,16 @@ export default function ProcessList() {
                   shortcut={Keyboard.Shortcut.Common.CopyPath}
                 />
               )}
+              {isShowingDetail && detail?.key === detailKey(process.id) && detail.details?.command ? (
+                <Action.CopyToClipboard
+                  title="Copy Command"
+                  content={detail.details.command}
+                  shortcut={{
+                    macOS: { modifiers: ["cmd", "shift"], key: "." },
+                    Windows: { modifiers: ["ctrl", "shift"], key: "." },
+                  }}
+                />
+              ) : null}
               <Action
                 title="Reload"
                 icon={Icon.ArrowClockwise}
@@ -1001,8 +1140,12 @@ export default function ProcessList() {
         setQuery(query);
         setVisibleCount(PAGE_SIZE);
       }}
+      isShowingDetail={isShowingDetail}
       onSelectionChange={(id) => {
         selectedItemId.current = id;
+        if (isShowingDetail) {
+          setDetailItemId(id);
+        }
       }}
       pagination={{
         pageSize: PAGE_SIZE,
@@ -1049,9 +1192,22 @@ export default function ProcessList() {
               key={`service:${service.name.toLowerCase()}`}
               id={`service:${service.name.toLowerCase()}`}
               title={service.displayName}
-              subtitle={service.name}
+              subtitle={isShowingDetail ? undefined : service.name}
               icon={{ source: Icon.MinusCircle, tintColor: Color.SecondaryText }}
               accessories={[{ tag: "Disabled" }]}
+              detail={
+                isShowingDetail ? (
+                  <List.Item.Detail
+                    metadata={
+                      <List.Item.Detail.Metadata>
+                        <List.Item.Detail.Metadata.Label title="Service" text={service.displayName} />
+                        <List.Item.Detail.Metadata.Label title="Service Name" text={service.name} />
+                        <List.Item.Detail.Metadata.Label title="Start Mode When Enabled" text={service.restoreTo} />
+                      </List.Item.Detail.Metadata>
+                    }
+                  />
+                ) : undefined
+              }
               actions={
                 <ActionPanel>
                   <Action
@@ -1077,6 +1233,15 @@ export default function ProcessList() {
                         showToastSafely({ title: "Could Not Remove It from the List", style: Toast.Style.Failure }),
                       )
                     }
+                  />
+                  <Action
+                    title={isShowingDetail ? "Hide Details" : "Show Details"}
+                    icon={Icon.Sidebar}
+                    shortcut={{
+                      macOS: { modifiers: ["cmd"], key: "i" },
+                      Windows: { modifiers: ["ctrl"], key: "i" },
+                    }}
+                    onAction={toggleDetail}
                   />
                 </ActionPanel>
               }
