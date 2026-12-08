@@ -1042,7 +1042,15 @@ export default function ProcessList() {
           isShowingCachedList ? undefined : (
             <ActionPanel>
               <Action title="Kill" icon={Icon.XMarkCircle} onAction={() => killProcess(process)} />
-              <Action title="Force Kill" icon={Icon.XMarkCircle} onAction={() => killProcess(process, true)} />
+              <Action
+                title="Force Kill"
+                icon={Icon.XMarkCircle}
+                shortcut={{
+                  macOS: { modifiers: ["cmd"], key: "return" },
+                  Windows: { modifiers: ["ctrl"], key: "return" },
+                }}
+                onAction={() => killProcess(process, true)}
+              />
               {canRestartProcess ? (
                 <Action
                   title="Restart"
@@ -1103,6 +1111,14 @@ export default function ProcessList() {
                   shortcut={Keyboard.Shortcut.Common.CopyPath}
                 />
               )}
+              <Action.CopyToClipboard
+                title="Copy PID"
+                content={String(process.id)}
+                shortcut={{
+                  macOS: { modifiers: ["cmd", "shift"], key: "c" },
+                  Windows: { modifiers: ["ctrl", "shift"], key: "c" },
+                }}
+              />
               {isShowingDetail && detail?.key === detailKey(process.id) && detail.details?.command ? (
                 <Action.CopyToClipboard
                   title="Copy Command"
