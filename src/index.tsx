@@ -39,6 +39,7 @@ import { parseCachedProcesses, serializeProcesses } from "./utils/process-cache"
 import { isSortBy, PAGE_SIZE, selectProcesses, SortBy, splitNotResponding, takePage } from "./utils/process-list";
 import { shouldRefreshProcesses } from "./utils/refresh";
 import { fetchProcessDetails, formatElapsed, ProcessDetails, toInlineCode } from "./utils/process-details";
+import { fetchMemoryStatus, MemoryStatus, PRESSURE_EMOJI } from "./utils/memory-level";
 import { ignoreRequestTimeouts } from "./utils/render-timeout";
 import {
   controlService,
@@ -168,6 +169,7 @@ export default function ProcessList() {
   const isShowingCachedListRef = useRef(isShowingCachedList);
   const lastCachedAt = useRef(0);
   const [fetchError, setFetchError] = useState<string>();
+  const [memoryStatus, setMemoryStatus] = useState<MemoryStatus>({});
   const [isLoadingProcesses, setIsLoadingProcesses] = useState(canRefreshProcesses);
   const [query, setQuery] = useState<string>("");
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
@@ -314,6 +316,7 @@ export default function ProcessList() {
     }
 
     isFetchingProcesses.current = true;
+    fetchMemoryStatus().then(setMemoryStatus);
     loadProcesses()
       .then(() => setFetchError(undefined))
       .catch((err) => {
@@ -1196,8 +1199,24 @@ export default function ProcessList() {
         <List.Section title="Not Responding">{notResponding.map(renderProcess)}</List.Section>
       ) : null}
       <List.Section
-        title="Processes"
-        subtitle={isShowingCachedList ? "Updating…" : `${processCount} running · up ${formatUptime(uptime())}`}
+        subtitle={
+          isShowingCachedList
+            ? "Updating…"
+            : [
+                `${processCount} processes`,
+                memoryStatus.freePercent === undefined
+                  ? undefined
+                  : [
+                      memoryStatus.pressure && PRESSURE_EMOJI[memoryStatus.pressure],
+                      `${memoryStatus.freePercent}% memory free`,
+                    ]
+                      .filter(Boolean)
+                      .join(" "),
+                `up ${formatUptime(uptime())}`,
+              ]
+                .filter(Boolean)
+                .join("  ·  ")
+        }
       >
         {page.items.map(renderProcess)}
       </List.Section>
