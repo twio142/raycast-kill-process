@@ -1,0 +1,33 @@
+name: Build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read extension name
+        run: echo "EXTENSION=$(jq -r .name package.json)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm run build
+
+      - name: Collect build output
+        run: |
+          cp -R "$HOME/.config/raycast/extensions/$EXTENSION" "$RUNNER_TEMP/$EXTENSION"
+          ls -laR "$RUNNER_TEMP/$EXTENSION"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.EXTENSION }}
+          path: ${{ runner.temp }}/${{ env.EXTENSION }}
+          include-hidden-files: true
